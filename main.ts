@@ -1,5 +1,5 @@
-// Deterministic nonogram solver: exact line solving + probing + CDCL search with nogood learning,
-// local-search phase guidance on large puzzles. Budgets are counted in line solves, never the clock.
+// Deterministic nonogram solver: exact line solving + belief-propagation-guided CDCL search
+// with nogood learning and probing. Budgets are counted in work units, never the clock.
 import { chmodSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { EntrySolver, gridText, parsePuzzle, verifyGrid } from './solver.mjs';
@@ -7,18 +7,13 @@ import { EntrySolver, gridText, parsePuzzle, verifyGrid } from './solver.mjs';
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-const TOTAL_WORK_CAP = 4600000;
-const CHUNK = 1200000;
+const TOTAL_WORK_CAP = 8200000;
+const CHUNK = 500000;
 
 function tierBudget(side) {
   if (side <= 30) return 150000;
-  if (side <= 50) return 2200000;
-  return 60000;
-}
-function lsStepsFor(side) {
-  if (side >= 60) return 6000;
-  if (side >= 40) return 4000;
-  return 0;
+  if (side <= 50) return 450000;
+  return 800000;
 }
 
 const ids = readdirSync(I).sort().filter((id) => {
@@ -62,7 +57,7 @@ for (const e of pass1Order) {
   try {
     e.solver = new EntrySolver(e.puzzle);
     const budget = Math.min(tierBudget(e.side), remaining);
-    const ok = e.solver.run(budget, lsStepsFor(e.side));
+    const ok = e.solver.run(budget, 1);
     totalUsed += e.solver.work;
     if (ok && e.solver.solution && verifyGrid(e.puzzle, e.solver.solution)) {
       e.solved = true;
@@ -72,16 +67,16 @@ for (const e of pass1Order) {
     // fall through to fallback below
   }
 }
-// Pass 2: redistribute leftover work to unsolved puzzles, largest first, resumable.
-const tierRank = (side) => (side > 30 && side <= 50 ? 0 : side > 50 ? 1 : 2);
-const unsolved = entries.filter((e) => e.puzzle && !e.solved).sort((a, b) => tierRank(a.side) - tierRank(b.side) || b.side - a.side || (a.id < b.id ? -1 : 1));
+// Pass 2: redistribute leftover work to unsolved puzzles, big first, resumable.
+const unsolved = entries.filter((e) => e.puzzle && !e.solved);
+const progressOf = (e) => {
+  try { const s = e.solver && e.solver.solver; return s ? s.fixedCount / s.N : 0; } catch { return 0; }
+};
 let progress = true;
-let midPhase = true;
 while (progress && totalUsed < TOTAL_WORK_CAP) {
   progress = false;
-  const active = midPhase ? unsolved.filter((e) => e.side > 30 && e.side <= 50) : unsolved;
-  if (midPhase && active.every((e) => e.solved)) { midPhase = false; progress = true; continue; }
-  for (const e of active) {
+  unsolved.sort((a, b) => progressOf(b) - progressOf(a) || b.side - a.side || (a.id < b.id ? -1 : 1));
+  for (const e of unsolved) {
     if (e.solved) continue;
     if (totalUsed >= TOTAL_WORK_CAP) break;
     try {
