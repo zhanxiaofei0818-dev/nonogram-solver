@@ -24,10 +24,12 @@ class CDCLSolver {
     this.ePre=new Int32Array(maxL+1); this.fPre=new Int32Array(maxL+1);
     this.fillMark=new Int32Array(maxL+1); this.canEmpty=new Uint8Array(maxL);
     this.fillCnt=new Float64Array(maxL);
-    this.lineBuf=new Int8Array(maxL); this.lineOut=new Int8Array(maxL);
+    this.lineBuf=new Int8Array(maxL); this.lineOut=new Int8Array(maxL); this.lineOut2=new Int8Array(maxL); this.minWork=new Int8Array(maxL);
     this.grid=new Int8Array(this.N);
     this.assignLevel=new Int32Array(this.N).fill(-1);
     this.reason=new Array(this.N).fill(null);
+    this.reasonLine=new Int32Array(this.N).fill(-1);
+    this.reasonMin=new Uint8Array(this.N);
     this.trail=[];
     this.level=0;
     this.activity=new Float64Array(this.N);
@@ -38,6 +40,8 @@ class CDCLSolver {
     this.watch=[]; for(let i=0;i<2*this.N;i++) this.watch.push([]);
     this.watchQueue=[];
     this.linePlacements=new Float64Array(this.H+this.W);
+    this.rowVer=new Int32Array(this.H); this.colVer=new Int32Array(this.W);
+    this.probeCache=new Map();
     this.dirtyRows=[]; this.dirtyCols=[]; this.rowHead=0; this.colHead=0;
     this.inRowQ=new Uint8Array(this.H); this.inColQ=new Uint8Array(this.W);
     this.lineCache=new Map();
@@ -355,16 +359,20 @@ class CDCLSolver {
     const x=li-H; for(let y=0;y<H;y++)buf[y]=this.grid[y*W+x]; return H;
   }
   clueOf(li){ return li<this.H?this.p.rows[li]:this.p.cols[li-this.H]; }
-  assign(cell,value,reasonCells){
+  assign(cell,value,reasonCells,lineId=-1){
     this.fixedCount++;
+    if(this.everAssigned)this.everAssigned[cell]=1;
     this.grid[cell]=value;
     this.assignLevel[cell]=this.level;
     this.reason[cell]=reasonCells;
+    this.reasonLine[cell]=lineId;
+    this.reasonMin[cell]=0;
     this.trail.push(cell);
     this.propagations++;
     // lit that became false:
     this.watchQueue.push(cell*2+(value===FILLED?0:1));
     { const ry=(cell/this.W)|0, cx=cell%this.W;
+      this.rowVer[ry]++; this.colVer[cx]++;
       if(!this.inRowQ[ry]){ this.inRowQ[ry]=1; this.dirtyRows.push(ry); }
       if(!this.inColQ[cx]){ this.inColQ[cx]=1; this.dirtyCols.push(cx); }
       this.plDirtyR[ry]=1; this.plDirtyC[cx]=1; }
@@ -376,10 +384,12 @@ class CDCLSolver {
     for(let i=0;i<L;i++){ h^=buf[i]+1; h=Math.imul(h,16777619); }
     const key=h>>>0;
     const ent=this.lineCache.get(key);
+    this._lastHit=false;
     if(ent&&ent.lineId===lineId&&ent.L===L){
       let same=true;
       for(let i=0;i<L;i++) if(ent.state[i]!==buf[i]){ same=false; break; }
       if(same){
+        this._lastHit=true;
         if(!ent.ok) return false;
         for(let i=0;i<L;i++) out[i]=ent.out[i];
         return true;
@@ -390,6 +400,65 @@ class CDCLSolver {
     this.lineCache.set(key,{lineId,L,ok,state:Int8Array.from(buf.subarray(0,L)),out:ok?Int8Array.from(out.subarray(0,L)):null});
     return ok;
   }
+
+  // Line geometry helpers for lazy reason minimization.
+  linePosOf(li,cell){ return li<this.H? cell%this.W : (cell/this.W)|0; }
+  lineCellAt(li,pos){ return li<this.H? li*this.W+pos : pos*this.W+(li-this.H); }
+  // Chunk-deletion minimization: smallest subset of `idxs` (line positions) with test(subset) true.
+  chunkMinimize(idxs,test){
+    let S=idxs.slice();
+    let chunk=Math.floor(S.length/2);
+    while(chunk>=1){
+      let i=0;
+      while(i<S.length){
+        const cand=S.slice(0,i).concat(S.slice(i+chunk));
+        if(cand.length>0&&test(cand)) S=cand;
+        else i+=chunk;
+      }
+      chunk=Math.floor(chunk/2);
+    }
+    return S;
+  }
+  // Minimize stored reason of `cell` (line-forced assignments only); caches result.
+  minReasonFor(cell){
+    const R=this.reason[cell];
+    if(this.minReasons===false) return R||[];
+    if(!R||this.reasonMin[cell]||this.reasonLine[cell]<0) return R||[];
+    this.reasonMin[cell]=1;
+    if(R.length<=6) return R;
+    const li=this.reasonLine[cell], L=li<this.H?this.W:this.H;
+    const clue=this.clueOf(li), revClue=li<this.H?this.revRows[li]:this.revCols[li-this.H];
+    const work=this.minWork, out=this.lineOut2;
+    const idxs=R.map(c=>this.linePosOf(li,c));
+    const tIdx=this.linePosOf(li,cell), tVal=this.grid[cell];
+    const test=(sub)=>{
+      work.fill(UNKNOWN,0,L);
+      for(const pos of sub) work[pos]=this.grid[this.lineCellAt(li,pos)];
+      this.work+=2;
+      const ok=this.solveLineB(work,L,clue,out,revClue);
+      return ok&&out[tIdx]===tVal;
+    };
+    const minimized=this.chunkMinimize(idxs,test).map(pos=>this.lineCellAt(li,pos));
+    this.reason[cell]=minimized;
+    return minimized;
+  }
+  // Minimize a line conflict's cell set (still contradictory subset).
+  minConflictCells(cells){
+    if(this.minReasons===false) return cells;
+    const li=this._conflictLine;
+    if(li===undefined||li<0||cells.length<=6) return cells;
+    const L=li<this.H?this.W:this.H;
+    const clue=this.clueOf(li), revClue=li<this.H?this.revRows[li]:this.revCols[li-this.H];
+    const work=this.minWork, out=this.lineOut2;
+    const idxs=cells.map(c=>this.linePosOf(li,c));
+    const test=(sub)=>{
+      work.fill(UNKNOWN,0,L);
+      for(const pos of sub) work[pos]=this.grid[this.lineCellAt(li,pos)];
+      this.work+=2;
+      return !this.solveLineB(work,L,clue,out,revClue);
+    };
+    return this.chunkMinimize(idxs,test).map(pos=>this.lineCellAt(li,pos));
+  }
   propagateLines(){
     const {W,H}=this;
     const buf=this.lineBuf,out=this.lineOut;
@@ -398,14 +467,14 @@ class CDCLSolver {
         const y=this.dirtyRows[this.rowHead++]; this.inRowQ[y]=0;
         let unk=0, nf=0;
         for(let x=0;x<W;x++){buf[x]=this.grid[y*W+x]; if(buf[x]===UNKNOWN)unk++; else this.fixedScratch[nf++]=y*W+x;}
-        if(unk===0){ if(!this.lineFits(buf,W,this.p.rows[y])) return Array.from(this.fixedScratch.subarray(0,nf)); continue; }
+        if(unk===0){ if(!this.lineFits(buf,W,this.p.rows[y])){ this._conflictLine=y; return Array.from(this.fixedScratch.subarray(0,nf)); } continue; }
         this.work+=this.lineCacheHit(buf,W,y)?1:8;
         if(this.work>this.workLimit||this.work>this.trialLimit) return 'budget';
-        if(!this.solveLineCached(buf,W,this.p.rows[y],out,this.revRows[y],y)) return Array.from(this.fixedScratch.subarray(0,nf));
+        if(!this.solveLineCached(buf,W,this.p.rows[y],out,this.revRows[y],y)){ this._conflictLine=y; return Array.from(this.fixedScratch.subarray(0,nf)); }
         let reasonArr=null;
         for(let x=0;x<W;x++) if(out[x]!==buf[x]){
           if(!reasonArr) reasonArr=Array.from(this.fixedScratch.subarray(0,nf));
-          this.assign(y*W+x,out[x],reasonArr);
+          this.assign(y*W+x,out[x],reasonArr,y);
         }
       }
       this.dirtyRows.length=0; this.rowHead=0;
@@ -413,14 +482,14 @@ class CDCLSolver {
         const x=this.dirtyCols[this.colHead++]; this.inColQ[x]=0;
         let unk=0, nf=0;
         for(let y=0;y<H;y++){buf[y]=this.grid[y*W+x]; if(buf[y]===UNKNOWN)unk++; else this.fixedScratch[nf++]=y*W+x;}
-        if(unk===0){ if(!this.lineFits(buf,H,this.p.cols[x])) return Array.from(this.fixedScratch.subarray(0,nf)); continue; }
+        if(unk===0){ if(!this.lineFits(buf,H,this.p.cols[x])){ this._conflictLine=H+x; return Array.from(this.fixedScratch.subarray(0,nf)); } continue; }
         this.work+=this.lineCacheHit(buf,H,1000+x)?1:8;
         if(this.work>this.workLimit||this.work>this.trialLimit) return 'budget';
-        if(!this.solveLineCached(buf,H,this.p.cols[x],out,this.revCols[x],1000+x)) return Array.from(this.fixedScratch.subarray(0,nf));
+        if(!this.solveLineCached(buf,H,this.p.cols[x],out,this.revCols[x],1000+x)){ this._conflictLine=H+x; return Array.from(this.fixedScratch.subarray(0,nf)); }
         let reasonArr=null;
         for(let y=0;y<H;y++) if(out[y]!==buf[y]){
           if(!reasonArr) reasonArr=Array.from(this.fixedScratch.subarray(0,nf));
-          this.assign(y*W+x,out[y],reasonArr);
+          this.assign(y*W+x,out[y],reasonArr,H+x);
         }
       }
       this.dirtyCols.length=0; this.colHead=0;
@@ -473,7 +542,7 @@ class CDCLSolver {
       if(this.assignLevel[c]<=0) continue;
       const r=this.reason[c];
       if(r===null||r===undefined) decisions.add(c);
-      else for(const a of r) stack.push(a);
+      else for(const a of this.minReasonFor(c)) stack.push(a);
     }
     return decisions;
   }
@@ -485,6 +554,7 @@ class CDCLSolver {
       if(this.assignLevel[cell]<=targetLevel) break;
       this.trail.pop();
       this.fixedCount--;
+      this.rowVer[(cell/this.W)|0]++; this.colVer[cell%this.W]++;
       if(savePhase) this.savedPhase[cell]=this.grid[cell];
       this.grid[cell]=UNKNOWN;
       this.assignLevel[cell]=-1;
@@ -499,6 +569,7 @@ class CDCLSolver {
     while(this.trail.length>trailLen){
       const cell=this.trail.pop();
       this.fixedCount--;
+      this.rowVer[(cell/this.W)|0]++; this.colVer[cell%this.W]++;
       this.grid[cell]=UNKNOWN;
       this.assignLevel[cell]=-1;
       this.reason[cell]=null;
@@ -516,6 +587,7 @@ class CDCLSolver {
   }
   // NOTE: watch semantics fixed in propagateAll below (process on lit becoming TRUE).
   processWatches2(){
+    this._conflictLine=-1;
     // watchQueue holds lits that became TRUE (nogood lits). Clause = OR of (lit false).
     while(this.watchQueue.length){
       const litTrue=this.watchQueue.pop();
@@ -585,7 +657,7 @@ class CDCLSolver {
       return {status:'stuck',fixedCount:fixed};
     }
     if(r){
-      const dec=this.expandToDecisions(r);
+      const dec=this.expandToDecisions(this.minConflictCells(r));
       this.undoToTrail(checkpoint); this.level=savedLevel;
       return {status:'contradiction',decisions:dec};
     }
@@ -691,7 +763,7 @@ class CDCLSolver {
       p=this.trail[idx--];
       seen.delete(p);
       pathC--;
-      lits=this.reason[p]||[];
+      lits=this.minReasonFor(p);
     }while(pathC>0);
     clause[0]=p;
     let backLevel=0;
@@ -699,6 +771,7 @@ class CDCLSolver {
     return {clause,backLevel};
   }
   handleConflict(conflictCells){
+    conflictCells=this.minConflictCells(conflictCells);
     this.conflicts++;
     this.varInc*=1/0.95;
     if(this.level===0){
@@ -736,7 +809,7 @@ class CDCLSolver {
       if(clauseSet.has(c)) return true;
       if(memo.has(c)) return memo.get(c);
       if(seen.has(c)) return false;
-      const r=this.reason[c];
+      const r=this.reasonLine[c]>=0?this.minReasonFor(c):this.reason[c];
       if(!r){ memo.set(c,false); return false; }
       seen.add(c);
       let ok=true;
@@ -747,7 +820,7 @@ class CDCLSolver {
     };
     const restAll=clause.slice(1).filter(c=>c!==assertCell);
     const rest=restAll.filter(c=>{
-      const r=this.reason[c];
+      const r=this.reasonLine[c]>=0?this.minReasonFor(c):this.reason[c];
       if(!r) return true;
       // removable if all antecedents are in clause or removable
       const seen=new Set([c]);
@@ -841,6 +914,7 @@ class CDCLSolver {
     let r=this.propagateAll();
     if(r) return r==='budget'?'budget':'contradiction';
     this.refreshCountsAndPhases();
+    if(this.bpDive) return 'stuck';
     const savedTrialCap=this.trialCap;
     this.trialCap=Math.max(this.trialCap,500);
     for(let round=0;round<40;round++){
@@ -930,7 +1004,8 @@ class CDCLSolver {
         this.plDirtyR[y]=0;
       }
       const c=this.rowsPl[y];
-      if(c>=2&&c<bestCount){ bestCount=c; best={isRow:true,idx:y}; }
+      let unkR=0; for(let x=0;x<W;x++) if(this.grid[y*W+x]===UNKNOWN)unkR++;
+      if(c>=2&&unkR>=4&&c<bestCount){ bestCount=c; best={isRow:true,idx:y}; }
     }
     for(let x=0;x<W;x++){
       if(this.plDirtyC[x]){
@@ -941,7 +1016,8 @@ class CDCLSolver {
         this.plDirtyC[x]=0;
       }
       const c=this.colsPl[x];
-      if(c>=2&&c<bestCount){ bestCount=c; best={isRow:false,idx:x}; }
+      let unkC=0; for(let y=0;y<H;y++) if(this.grid[y*W+x]===UNKNOWN)unkC++;
+      if(c>=2&&unkC>=4&&c<bestCount){ bestCount=c; best={isRow:false,idx:x}; }
     }
     if(!best||bestCount>120) return null;
     const L=best.isRow?W:H;
@@ -993,6 +1069,309 @@ class CDCLSolver {
     this.trialCap=savedTrialCap;
     return result;
   }
+
+  // Candidate cells for core probing: unknown cells in tight lines (few unknowns).
+  coreCandidates(cap){
+    const {W,H}=this;
+    const lineUnk=new Int32Array(H+W);
+    for(let y=0;y<H;y++){ let u=0; for(let x=0;x<W;x++) if(this.grid[y*W+x]===UNKNOWN)u++; lineUnk[y]=u; }
+    for(let x=0;x<W;x++){ let u=0; for(let y=0;y<H;y++) if(this.grid[y*W+x]===UNKNOWN)u++; lineUnk[H+x]=u; }
+    const tight=[], diffuse=[];
+    for(let i=0;i<this.N;i++){
+      if(this.grid[i]!==UNKNOWN)continue;
+      const y=(i/W)|0,x=i%W;
+      const lu=Math.min(lineUnk[y],lineUnk[H+x]);
+      if(lu<=16) tight.push([i,lu]);
+      else if(lu<=30) diffuse.push(i);
+    }
+    tight.sort((a,b)=>a[1]-b[1]||Math.abs(this.bpBelief?this.bpBelief[b[0]]:0)-Math.abs(this.bpBelief?this.bpBelief[a[0]]:0)||a[0]-b[0]);
+    const chosen=new Set();
+    const out=[];
+    for(const [i] of tight){ if(out.length>=Math.floor(cap*0.6))break; chosen.add(i); out.push(i); }
+    // high-activity unknown cells (conflict-involved), any line
+    const byAct=[];
+    for(let i=0;i<this.N;i++) if(this.grid[i]===UNKNOWN&&!chosen.has(i)) byAct.push(i);
+    byAct.sort((a,b)=>this.activity[b]-this.activity[a]||a-b);
+    for(const i of byAct){ if(out.length>=cap)break; chosen.add(i); out.push(i); }
+    // remaining tight cells fill up
+    for(const [i] of tight){ if(out.length>=cap)break; if(!chosen.has(i)){ chosen.add(i); out.push(i); } }
+    return out;
+  }
+  // Probing over core candidates: assign forced cells, learn nogoods, return gains.
+  probeCore(){
+    const gains=new Map();
+    for(let round=0;round<3;round++){
+      const cand=this.coreCandidates(this.bpProbeCap??64);
+      if(cand.length===0) break;
+      let assigned=false;
+      const fixedBefore=this.countFixed();
+      for(const cell of cand){
+        if(this.grid[cell]!==UNKNOWN) continue;
+        if(this.work>this.workLimit) return 'budget';
+        const cy=(cell/this.W)|0, cx=cell%this.W;
+        const cached=this.probeCache.get(cell);
+        if(cached&&cached.rv===this.rowVer[cy]&&cached.cv===this.colVer[cx]){
+          gains.set(cell,{min:cached.min,sum:cached.sum});
+          continue;
+        }
+        const firstVal=this.bpBelief?(this.bpBelief[cell]>=0?FILLED:EMPTY):this.savedPhase[cell];
+        const otherVal=firstVal===FILLED?EMPTY:FILLED;
+        const a=this.trial(cell,firstVal);
+        if(a.status==='budget') return 'budget';
+        if(a.status==='solved'){ this.grid.set(a.grid); return 'solved'; }
+        if(a.status==='contradiction'){
+          const D=[...a.decisions];
+          if(D.length<=48) this.addNogood(D.map(c=>c*2+(this.grid[c]===FILLED?0:1)));
+          for(const c of a.decisions) this.bump(c);
+          this.assign(cell,otherVal,D.filter(c=>c!==cell));
+          const r=this.propagateAll();
+          if(r==='budget') return 'budget';
+          if(r) return {conflict:r};
+          assigned=true; continue;
+        }
+        const b=this.trial(cell,otherVal);
+        if(b.status==='budget') return 'budget';
+        if(b.status==='solved'){ this.grid.set(b.grid); return 'solved'; }
+        if(b.status==='contradiction'){
+          const D=[...b.decisions];
+          if(D.length<=48) this.addNogood(D.map(c=>c*2+(this.grid[c]===FILLED?0:1)));
+          for(const c of b.decisions) this.bump(c);
+          this.assign(cell,firstVal,D.filter(c=>c!==cell));
+          const r=this.propagateAll();
+          if(r==='budget') return 'budget';
+          if(r) return {conflict:r};
+          assigned=true; continue;
+        }
+        const gainA=a.fixedCount-fixedBefore, gainB=b.fixedCount-fixedBefore;
+        gains.set(cell,{min:Math.min(gainA,gainB),sum:gainA+gainB});
+        if(this.probeCache.size>20000) this.probeCache.clear();
+        this.probeCache.set(cell,{rv:this.rowVer[cy],cv:this.colVer[cx],min:Math.min(gainA,gainB),sum:gainA+gainB});
+      }
+      if(!assigned) break;
+    }
+    return {gains};
+  }
+
+  tightestLine(maxCount){
+    const {W,H}=this; const buf=this.lineBuf;
+    let best=null,bestCount=Infinity;
+    for(let y=0;y<H;y++){
+      if(this.plDirtyR[y]){
+        let unk=0;
+        for(let x=0;x<W;x++){ buf[x]=this.grid[y*W+x]; if(buf[x]===UNKNOWN)unk++; }
+        this.work+=2;
+        this.rowsPl[y]=unk===0?0:this.placementsCount(buf,W,this.p.rows[y]);
+        this.plDirtyR[y]=0;
+      }
+      const c=this.rowsPl[y];
+      if(c>=2&&c<bestCount){ bestCount=c; best={isRow:true,idx:y}; }
+    }
+    for(let x=0;x<W;x++){
+      if(this.plDirtyC[x]){
+        let unk=0;
+        for(let y=0;y<H;y++){ buf[y]=this.grid[y*W+x]; if(buf[y]===UNKNOWN)unk++; }
+        this.work+=2;
+        this.colsPl[x]=unk===0?0:this.placementsCount(buf,H,this.p.cols[x]);
+        this.plDirtyC[x]=0;
+      }
+      const c=this.colsPl[x];
+      if(c>=2&&c<bestCount){ bestCount=c; best={isRow:false,idx:x}; }
+    }
+    if(!best||bestCount>maxCount) return null;
+    return {...best,count:bestCount};
+  }
+  trialPlacement(assigns){
+    const checkpoint=this.trail.length;
+    const savedLevel=this.level;
+    const fixedBefore=this.fixedCount;
+    this.trialLimit=this.work+this.trialCap;
+    for(const [cell,val] of assigns){ this.level++; this.assign(cell,val,null); }
+    const r=this.propagateAll();
+    this.trialLimit=Infinity;
+    if(r==='budget'){
+      const over=this.work>this.workLimit;
+      const gain=this.fixedCount-fixedBefore;
+      this.undoToTrail(checkpoint); this.level=savedLevel;
+      return over?{status:'budget'}:{status:'stuck',gain};
+    }
+    if(r){
+      const D=this.expandToDecisions(this.minConflictCells(r));
+      this.undoToTrail(checkpoint); this.level=savedLevel;
+      return {status:'contradiction',decisions:D};
+    }
+    if(this.fixedCount===this.N){
+      const ok=verifyGrid(this.p,this.grid);
+      const g=ok?this.grid.slice():null;
+      this.undoToTrail(checkpoint); this.level=savedLevel;
+      return ok?{status:'solved',grid:g}:{status:'contradiction',decisions:new Set(assigns.map(a=>a[0]))};
+    }
+    const gain=this.fixedCount-fixedBefore;
+    this.undoToTrail(checkpoint); this.level=savedLevel;
+    return {status:'stuck',gain};
+  }
+  // Placement-lookahead branching for diffuse cores. Returns 'assigned'|'solved'|'budget'|{conflict}|null.
+  corePlacementBranch(){
+    const tl=this.tightestLine(1e18);
+    if(!tl) return null;
+    const {W,H}=this;
+    const L=tl.isRow?W:H;
+    const clue=tl.isRow?this.p.rows[tl.idx]:this.p.cols[tl.idx];
+    const buf=this.lineBuf;
+    for(let i=0;i<L;i++) buf[i]=tl.isRow?this.grid[tl.idx*W+i]:this.grid[i*W+tl.idx];
+    const placements=this.enumeratePlacements(buf,L,clue,160);
+    if(placements.length===0) return null;
+    const scored=[];
+    const plGrid=new Int8Array(L);
+    for(const starts of placements){
+      plGrid.fill(EMPTY);
+      for(let j=0;j<clue.length;j++) for(let t=0;t<clue[j];t++) plGrid[starts[j]+t]=FILLED;
+      let score=0; const assigns=[];
+      for(let i=0;i<L;i++){
+        if(buf[i]!==UNKNOWN) continue;
+        const cell=tl.isRow?tl.idx*W+i:i*W+tl.idx;
+        assigns.push([cell,plGrid[i]]);
+        if(this.bpBelief){ const ph=this.bpBelief[cell]>=0?FILLED:EMPTY; score+=plGrid[i]===ph?Math.abs(this.bpBelief[cell]):-Math.abs(this.bpBelief[cell]); }
+      }
+      if(assigns.length<3) return null;
+      scored.push({assigns,score});
+    }
+    scored.sort((a,b)=>b.score-a.score);
+    const trials=scored.slice(0,12);
+    const survivors=[];
+    let smallestD=null;
+    for(const tr of trials){
+      if(this.work>this.workLimit) return 'budget';
+      const res=this.trialPlacement(tr.assigns);
+      if(res.status==='budget') return 'budget';
+      if(res.status==='solved'){ this.grid.set(res.grid); return 'solved'; }
+      if(res.status==='contradiction'){
+        const D=[...res.decisions];
+        if(D.length<=64) this.addNogood(D.map(c=>c*2+(this.grid[c]===FILLED?0:1)));
+        for(const c of res.decisions) this.bump(c);
+        if(!smallestD||D.length<smallestD.length) smallestD=D;
+        continue;
+      }
+      survivors.push({...tr,gain:res.gain});
+    }
+    let chosen=null;
+    if(survivors.length>0){
+      survivors.sort((a,b)=>(b.gain*10+b.score)-(a.gain*10+a.score));
+      chosen=survivors[0];
+    } else if(trials.length>0){
+      chosen=trials[0]; // all contradicted: assign best-scored, nogoods/propagation will derive conflict
+    } else return null;
+    for(const [cell,val] of chosen.assigns){
+      if(this.grid[cell]!==UNKNOWN) continue;
+      this.level++; this.assign(cell,val,null);
+    }
+    this.decisions++;
+    const r=this.propagateAll();
+    if(r==='budget') return 'budget';
+    if(r) return {conflict:r};
+    if(this.fixedCount===this.N&&verifyGrid(this.p,this.grid)) return 'solved';
+    return 'assigned';
+  }
+  dfsCore(){
+    // Build decision frames from current trail (dive decisions included).
+    const frames=[];
+    const frameOf=new Map();
+    for(let i=0;i<this.trail.length;i++){
+      const c=this.trail[i];
+      if(this.reason[c]===null||this.reason[c]===undefined){ frameOf.set(c,frames.length); frames.push({cell:c,checkpoint:i,val:this.grid[c],flipped:false,confSet:new Set()}); }
+    }
+    const savedTrialCap=this.trialCap;
+    this.trialCap=130;
+    let nodes=0;
+    const flipFrame=(fi)=>{
+      const f=frames[fi];
+      frames.length=fi+1;
+      this.undoToTrail(f.checkpoint);
+      this.level=this.trail.length?this.assignLevel[this.trail[this.trail.length-1]]:0;
+      this.level++;
+      f.val=f.val===FILLED?EMPTY:FILLED;
+      f.flipped=true;
+      this.assign(f.cell,f.val,null);
+    };
+    // Conflict-directed backjumping over decision frames; Dcells = culprit decision cells.
+    const backjump=(Dcells)=>{
+      let Dframes=new Set();
+      for(const c of Dcells){ const fi=frameOf.get(c); if(fi!==undefined&&fi<frames.length&&frames[fi].cell===c) Dframes.add(fi); }
+      while(true){
+        if(Dframes.size===0) return false;
+        let fi=-1; for(const x of Dframes) if(x>fi)fi=x;
+        const f=frames[fi];
+        if(!f.flipped){
+          for(const x of Dframes) if(x!==fi) f.confSet.add(x);
+          flipFrame(fi);
+          return true;
+        }
+        // exhausted frame: merge its conflict set and jump higher
+        Dframes.delete(fi);
+        for(const x of f.confSet) if(x<fi) Dframes.add(x);
+        frames.length=fi;
+        frameOf.delete(f.cell);
+      }
+    };
+    const chronological=()=>{
+      while(frames.length){
+        const f=frames[frames.length-1];
+        if(!f.flipped){ flipFrame(frames.length-1); return true; }
+        frameOf.delete(f.cell); frames.pop();
+      }
+      return false;
+    };
+    const handleConflictDFS=(cells)=>{
+      const D=this.expandToDecisions(this.minConflictCells(cells));
+      if(D.size===0) return 'contradiction';
+      if(D.size<=64) this.addNogood([...D].map(c=>c*2+(this.grid[c]===FILLED?0:1)));
+      for(const c of D) this.bump(c);
+      return backjump(D)?null:'contradiction';
+    };
+    let result='stuck';
+    while(true){
+      nodes++;
+      if(this.work>this.workLimit){ result='budget'; break; }
+      let r=this.propagateAll();
+      if(r==='budget'){ result='budget'; break; }
+      if(r){ const h=handleConflictDFS(r); if(h){ result=h; break; } continue; }
+      if(this.fixedCount===this.N){
+        if(verifyGrid(this.p,this.grid)){ result='solved'; break; }
+        if(!chronological()){ result='contradiction'; break; }
+        continue;
+      }
+      const pc=this.probeCore();
+      if(pc==='solved'){ result='solved'; break; }
+      if(pc==='budget'){ result='budget'; break; }
+      if(pc.conflict){ const h=handleConflictDFS(pc.conflict); if(h){ result=h; break; } continue; }
+      r=this.propagateAll();
+      if(r==='budget'){ result='budget'; break; }
+      if(r){ const h=handleConflictDFS(r); if(h){ result=h; break; } continue; }
+      if(this.fixedCount===this.N){
+        if(verifyGrid(this.p,this.grid)){ result='solved'; break; }
+        if(!chronological()){ result='contradiction'; break; }
+        continue;
+      }
+      if(nodes%60===0&&this.bpBelief) this.computeBP(10);
+      let bestCell=-1,bestScore=-Infinity;
+      const gains=pc.gains;
+      for(let i=0;i<this.N;i++){
+        if(this.grid[i]!==UNKNOWN)continue;
+        let score=this.bpBelief?Math.abs(this.bpBelief[i])*10:0;
+        score+=Math.min(this.activity[i],100)*0.1;
+        if(gains&&gains.has(i)){ const g=gains.get(i); score+=(g.min+1)*(g.sum+2); }
+        if(score>bestScore){bestScore=score;bestCell=i;}
+      }
+      if(bestCell<0){ if(!chronological()){ result='contradiction'; break; } continue; }
+      const val=this.bpBelief?(this.bpBelief[bestCell]>=0?FILLED:EMPTY):this.savedPhase[bestCell];
+      frameOf.set(bestCell,frames.length);
+      frames.push({cell:bestCell,checkpoint:this.trail.length,val,flipped:false,confSet:new Set()});
+      this.level++;
+      this.assign(bestCell,val,null);
+    }
+    this.trialCap=savedTrialCap;
+    this._dfsNodes=(this._dfsNodes||0)+nodes;
+    return result;
+  }
   cdclLoop(){
     let r=null;
     let restartIdx=this._restartIdx||0, conflictsAtRestart=this._conflictsAtRestart||0;
@@ -1019,9 +1398,58 @@ class CDCLSolver {
       }
       let gains=null;
       let conflicted=false;
-      for(let round=0;round<this.probeRounds;round++){
+      if(this.bpBelief&&this._coreRestartConf!==undefined&&this.conflicts-this._coreRestartConf>=(this._coreRestartGap??250)){
+        this._coreRestartGap=Math.floor((this._coreRestartGap??250)*1.4);
+        this._coreRestartConf=this.conflicts;
+        this._coreBaseConflicts=this.conflicts;
+        this.unassignTo(0);
+        r=this.propagateAll();
+        if(r==='budget') break;
+        if(r){ const h=this.handleConflict(r); if(h==='unsat') return 'contradiction'; }
+        this.computeBP(20);
+        continue;
+      }
+      const tailMode=this.bpBelief&&unk<400;
+      const coreMode=this.bpBelief&&this.bpCoreMode&&!tailMode&&unk<1600&&Math.max(this.W,this.H)>=55;
+      let diveMode=this.bpBelief&&!tailMode&&!coreMode&&this.conflicts<this.bpDiveConflicts;
+      if(tailMode&&!this._tailEntered){ this._tailEntered=true; this._tailConflicts0=this.conflicts;
+        const ps=this.probeSaturate(); if(ps==='solved') return 'solved'; if(ps==='contradiction') return 'contradiction'; if(ps==='budget') return 'budget'; }
+      const probeRounds=diveMode?(unk<700?1:0):(tailMode?2:this.probeRounds);
+      const probeK=diveMode?4:(tailMode?24:this.probeK);
+      if(coreMode){
+        const savedTrialCap=this.trialCap; this.trialCap=400;
+        const pb=this.corePlacementBranch();
+        if(pb==='solved') return 'solved';
+        if(pb==='budget') return 'budget';
+        if(pb&&pb.conflict){
+          const h=this.handleConflict(pb.conflict);
+          if(h==='unsat') return 'contradiction';
+          r=this.propagateAll();
+          if(r==='budget') return 'budget';
+          if(r){ const h2=this.handleConflict(r); if(h2==='unsat') return 'contradiction'; }
+          this.trialCap=savedTrialCap;
+          continue;
+        }
+        if(pb==='assigned'){ this.trialCap=savedTrialCap; continue; }
+        this.trialCap=150;
+        const pc=this.probeCore();
+        this.trialCap=savedTrialCap;
+        if(pc==='solved') return 'solved';
+        if(pc==='budget') return 'budget';
+        if(pc.conflict){
+          const h=this.handleConflict(pc.conflict);
+          if(h==='unsat') return 'contradiction';
+          r=this.propagateAll();
+          if(r==='budget') return 'budget';
+          if(r){ const h2=this.handleConflict(r); if(h2==='unsat') return 'contradiction'; }
+          continue;
+        }
+        gains=pc.gains;
+        if(this.conflicts-(this._coreBpConf??0)>=30){ this._coreBpConf=this.conflicts; this.computeBP(12); }
+      }
+      for(let round=0;round<(coreMode?0:probeRounds);round++){
         const before=this.countFixed();
-        const pr=this.probeRound(this.probeK);
+        const pr=this.probeRound(probeK);
         if(pr==='solved') return 'solved';
         if(pr==='budget') return 'budget';
         if(pr.conflict){
@@ -1037,7 +1465,7 @@ class CDCLSolver {
         if(this.countFixed()===before) break;
       }
       if(conflicted) continue;
-      if(this.conflicts-conflictsAtRestart>=this.luby(restartIdx+1)*this.restartBase){
+      if(!diveMode&&!coreMode&&(!tailMode||this.conflicts-(this._tailConflicts0??0)>=2000)&&this.conflicts-conflictsAtRestart>=this.luby(restartIdx+1)*this.restartBase){
         restartIdx++; conflictsAtRestart=this.conflicts; this.restarts++;
         this._restartIdx=restartIdx; this._conflictsAtRestart=conflictsAtRestart;
         this.unassignTo(0);
@@ -1051,19 +1479,46 @@ class CDCLSolver {
           if(ps==='budget') break;
           this.refreshCountsAndPhases();
         }
+        if(this.bpBelief&&(this.fixedCount-(this.bpFixedAt??0)>=60||this.restarts%4===0)) this.computeBP(18);
         continue;
       }
+      // BP refresh conditioned on current trail
+      if(diveMode){
+        const stale=this.fixedCount-(this.bpFixedAt??0);
+        const backjumped=(this.bpFixedAt??0)-this.fixedCount>=40;
+        let need=(backjumped&&this.work-(this._bpWorkAt??0)>=150000)||stale>=(this.bpCadence??150)||(unk<500&&stale>=30);
+        if(!need&&stale>=25){
+          let maxConf=0;
+          for(let i=0;i<this.N;i++) if(this.grid[i]===UNKNOWN){ const c=Math.abs(this.bpBelief[i]); if(c>maxConf)maxConf=c; }
+          need=maxConf<8;
+        }
+        if(need) this.computeBP(14);
+      } else if(tailMode){
+        if(this.conflicts-(this._bpConfAt??0)>=120){ this._bpConfAt=this.conflicts; this.computeBP(10); }
+      }
       let bestCell=-1,bestScore=-Infinity;
+      let mc=0;
       for(let i=0;i<this.N;i++){
         if(this.grid[i]!==UNKNOWN)continue;
-        let score=this.activity[i];
-        if(gains&&gains.has(i)){ const g=gains.get(i); score+=g.min*2+g.sum*0.2; }
+        if(this.bpBelief){ const c=Math.abs(this.bpBelief[i]); if(c>mc)mc=c; }
+        let score;
+        if(diveMode){
+          score=Math.abs(this.bpBelief[i])*1000+Math.min(this.activity[i],100);
+        } else if(coreMode){
+          score=Math.abs(this.bpBelief[i])*10+Math.min(this.activity[i],100)*0.1;
+          if(gains&&gains.has(i)){ const g=gains.get(i); score+=(g.min+1)*(g.sum+2); }
+        } else {
+          score=this.activity[i];
+          if(gains&&gains.has(i)){ const g=gains.get(i); score+=g.min*2+g.sum*0.2; }
+          if(this.bpBelief) score+=Math.abs(this.bpBelief[i])*2;
+        }
         if(score>bestScore){bestScore=score;bestCell=i;}
       }
+      this._lastMaxConf=mc;
       if(bestCell<0) break;
       this.decisions++;
       let placed=false;
-      if(this.decisions%2===0){
+      if(!diveMode&&(coreMode||this.decisions%2===0)){
         const assigns=this.bestLinePlacement();
         if(assigns&&assigns.length>=4){
           // one decision level per placed cell: 1UIP analysis requires a single decision per level
@@ -1072,7 +1527,7 @@ class CDCLSolver {
           placed=true;
         }
       }
-      if(!placed){ this.level++; this.assign(bestCell,this.savedPhase[bestCell],null); }
+      if(!placed){ this.level++; this.assign(bestCell,(diveMode||coreMode)?(this.bpBelief[bestCell]>=0?FILLED:EMPTY):this.savedPhase[bestCell],null); }
       r=this.propagateAll();
       if(r==='budget') break;
       if(r){
@@ -1085,6 +1540,50 @@ class CDCLSolver {
     }
     this._restartIdx=restartIdx; this._conflictsAtRestart=conflictsAtRestart;
     return this.work>this.workLimit?'budget':'stuck';
+  }
+
+  computeBP(iters){
+    const W=this.W,H=this.H,N=this.N;
+    if(!this.bpState){
+      const rowLines=this.p.rows.map(c=>makeBPLine(c,W));
+      const colLines=this.p.cols.map(c=>makeBPLine(c,H));
+      let perIter=0;
+      for(const l of rowLines)perIter+=l.L*l.NS;
+      for(const l of colLines)perIter+=l.L*l.NS;
+      this.bpState={rowLines,colLines,msgR:new Float64Array(N),msgC:new Float64Array(N),
+        lo:new Float64Array(Math.max(W,H)),mo:new Float64Array(Math.max(W,H)),perIter};
+      this.bpBelief=new Float64Array(N);
+      this.everAssigned=new Uint8Array(N);
+    }
+    const st=this.bpState, {rowLines,colLines,msgR,msgC,lo,mo}=st;
+    const FIX=40, damp=this.bpDamp??0.4;
+    let itersRun=0;
+    for(let it=0;it<iters;it++){
+      itersRun++;
+      let maxDelta=0;
+      for(let y=0;y<H;y++){
+        let anyUnk=false;
+        for(let x=0;x<W;x++){ const i=y*W+x; if(this.grid[i]===UNKNOWN)anyUnk=true; lo[x]=this.grid[i]!==UNKNOWN?(this.grid[i]===FILLED?FIX:-FIX):msgC[i]; }
+        if(!anyUnk) continue;
+        bpLineMarginals(rowLines[y],lo,mo);
+        for(let x=0;x<W;x++){ const i=y*W+x; if(this.grid[i]!==UNKNOWN)continue; const ext=mo[x]-lo[x]; const nv=msgR[i]*(1-damp)+ext*damp; const d=Math.abs(nv-msgR[i]); if(d>maxDelta)maxDelta=d; msgR[i]=nv; }
+      }
+      for(let x=0;x<W;x++){
+        let anyUnk=false;
+        for(let y=0;y<H;y++){ const i=y*W+x; if(this.grid[i]===UNKNOWN)anyUnk=true; lo[y]=this.grid[i]!==UNKNOWN?(this.grid[i]===FILLED?FIX:-FIX):msgR[i]; }
+        if(!anyUnk) continue;
+        bpLineMarginals(colLines[x],lo,mo);
+        for(let y=0;y<H;y++){ const i=y*W+x; if(this.grid[i]!==UNKNOWN)continue; const ext=mo[y]-lo[y]; const nv=msgC[i]*(1-damp)+ext*damp; const d=Math.abs(nv-msgC[i]); if(d>maxDelta)maxDelta=d; msgC[i]=nv; }
+      }
+      if(it>=25&&maxDelta<0.001) break;
+    }
+    this.work += Math.ceil(itersRun*st.perIter/85);
+    for(let i=0;i<N;i++){
+      this.bpBelief[i]=msgR[i]+msgC[i];
+      if(this.grid[i]===UNKNOWN&&!this.everAssigned[i]) this.savedPhase[i]=this.bpBelief[i]>=0?FILLED:EMPTY;
+    }
+    this.bpFixedAt=this.fixedCount;
+    this._bpWorkAt=this.work;
   }
   solve(workLimit,opts={}){
     this.workLimit=workLimit;
@@ -1101,7 +1600,50 @@ class CDCLSolver {
     return {solution:null,work:this.work,conflicts:this.conflicts,decisions:this.decisions,restarts:this.restarts};
   }
 }
-function mulberry(seed){ let a=seed>>>0; return ()=>{ a|=0; a=a+0x6D2B79F5|0; let t=Math.imul(a^a>>>15,1|a); t=t+Math.imul(t^t>>>7,61|t)^t; return ((t^t>>>14)>>>0)/4294967296; }; }
+function makeBPLine(clue,L){
+  const k=clue.length; const off=new Int32Array(k+1); let s=0;
+  for(let j=0;j<=k;j++){ off[j]=s; s+=(j<k?clue[j]:0)+1; }
+  const NS=s;
+  const eNext=new Int32Array(NS).fill(-1), fNext=new Int32Array(NS).fill(-1);
+  for(let j=0;j<=k;j++){ const maxr=j<k?clue[j]:0; for(let r=0;r<=maxr;r++){ const st=off[j]+r;
+    if(r===0)eNext[st]=off[j]; else if(j<k&&r===clue[j])eNext[st]=off[j+1];
+    if(j<k&&r<clue[j])fNext[st]=off[j]+r+1; } }
+  return {clue,L,k,NS,eNext,fNext,endA:off[k],endB:k>0?off[k-1]+clue[k-1]:-1,
+    F:new Float64Array((L+1)*NS),B:new Float64Array((L+1)*NS),wF:new Float64Array(L),wE:new Float64Array(L)};
+}
+const SIG_TABLE=(()=>{ const t=new Float64Array(4097); for(let i=0;i<=4096;i++){ const x=-32+i/64; t[i]=1/(1+Math.exp(-x)); } return t; })();
+function bpLineMarginals(line,lo,outLO){
+  const {L,NS,eNext,fNext,endA,endB,F,B,wF,wE}=line;
+  F.fill(0); B.fill(0); F[0]=1;
+  for(let i=0;i<L;i++){ let q=((lo[i]+32)*64)|0; if(q<0)q=0; else if(q>4096)q=4096; const p=SIG_TABLE[q]; wF[i]=p; wE[i]=1-p; }
+  for(let i=0;i<L;i++){
+    const base=i*NS,nb=(i+1)*NS; let norm=0; const we=wE[i],wf=wF[i];
+    for(let st=0;st<NS;st++){ const v=F[base+st]; if(v===0)continue;
+      const ne=eNext[st]; if(ne>=0)F[nb+ne]+=v*we;
+      const nf=fNext[st]; if(nf>=0)F[nb+nf]+=v*wf; }
+    for(let st=0;st<NS;st++)norm+=F[nb+st];
+    if(norm>0)for(let st=0;st<NS;st++)F[nb+st]/=norm;
+  }
+  B[L*NS+endA]=1; if(endB>=0)B[L*NS+endB]=1;
+  for(let i=L-1;i>=0;i--){
+    const base=i*NS,nb=(i+1)*NS; let norm=0; const we=wE[i],wf=wF[i];
+    for(let st=0;st<NS;st++){
+      let v=0; const ne=eNext[st]; if(ne>=0)v+=we*B[nb+ne];
+      const nf=fNext[st]; if(nf>=0)v+=wf*B[nb+nf];
+      B[base+st]=v; norm+=v; }
+    if(norm>0)for(let st=0;st<NS;st++)B[base+st]/=norm;
+  }
+  for(let i=0;i<L;i++){
+    const base=i*NS,nb=(i+1)*NS; let mF=0,mE=0; const we=wE[i],wf=wF[i];
+    for(let st=0;st<NS;st++){ const v=F[base+st]; if(v===0)continue;
+      const nf=fNext[st]; if(nf>=0)mF+=v*wf*B[nb+nf];
+      const ne=eNext[st]; if(ne>=0)mE+=v*we*B[nb+ne]; }
+    const tot=mF+mE;
+    if(tot<=0){ outLO[i]=0; continue; }
+    const p=Math.min(1-1e-12,Math.max(1e-12,mF/tot));
+    outLO[i]=Math.log(p/(1-p));
+  }
+}
 
 class LineDP {
   constructor(clue, L){
@@ -1127,67 +1669,6 @@ class LineDP {
     this.choice=new Int8Array((L+1)*this.S);
     this.prevS=new Int32Array((L+1)*this.S);
   }
-  cost(cur, lockVal){
-    const {L,S,f,eNext,fNext,endSt,endSt2}=this;
-    const INF=1e9;
-    f.fill(INF,0,(L+1)*S);
-    f[0]=0;
-    for(let i=0;i<L;i++){
-      const lv=lockVal?lockVal[i]:-1;
-      const base=i*S, nb=(i+1)*S;
-      const cFill=cur[i]===EMPTY?1:0, cEmpty=cur[i]===FILLED?1:0;
-      for(let st=0;st<S;st++){
-        const v=f[base+st]; if(v>=INF)continue;
-        if(lv!==FILLED){ const ns=eNext[st]; if(ns>=0){ const c=v+cEmpty; if(c<f[nb+ns])f[nb+ns]=c; } }
-        if(lv!==EMPTY){ const ns=fNext[st]; if(ns>=0){ const c=v+cFill; if(c<f[nb+ns])f[nb+ns]=c; } }
-      }
-    }
-    let tot=f[L*S+endSt];
-    if(endSt2>=0) tot=Math.min(tot,f[L*S+endSt2]);
-    return tot;
-  }
-  costs(cur, lockVal, costF, costE){
-    const {L,S,f,b,eNext,fNext,endSt,endSt2}=this;
-    const INF=1e9;
-    f.fill(INF,0,(L+1)*S); b.fill(INF,0,(L+1)*S);
-    f[0]=0;
-    for(let i=0;i<L;i++){
-      const lv=lockVal?lockVal[i]:-1;
-      const base=i*S, nb=(i+1)*S;
-      const cFill=cur[i]===EMPTY?1:0, cEmpty=cur[i]===FILLED?1:0;
-      for(let st=0;st<S;st++){
-        const v=f[base+st]; if(v>=INF)continue;
-        if(lv!==FILLED){ const ns=eNext[st]; if(ns>=0){ const c=v+cEmpty; if(c<f[nb+ns])f[nb+ns]=c; } }
-        if(lv!==EMPTY){ const ns=fNext[st]; if(ns>=0){ const c=v+cFill; if(c<f[nb+ns])f[nb+ns]=c; } }
-      }
-    }
-    b[L*S+endSt]=0; if(endSt2>=0)b[L*S+endSt2]=0;
-    for(let i=L-1;i>=0;i--){
-      const lv=lockVal?lockVal[i]:-1;
-      const base=i*S, nb=(i+1)*S;
-      const cFill=cur[i]===EMPTY?1:0, cEmpty=cur[i]===FILLED?1:0;
-      for(let st=0;st<S;st++){
-        let best=INF;
-        if(lv!==FILLED){ const ns=eNext[st]; if(ns>=0){ const c=cEmpty+b[nb+ns]; if(c<best)best=c; } }
-        if(lv!==EMPTY){ const ns=fNext[st]; if(ns>=0){ const c=cFill+b[nb+ns]; if(c<best)best=c; } }
-        b[base+st]=best;
-      }
-    }
-    for(let i=0;i<L;i++){
-      const lv=lockVal?lockVal[i]:-1;
-      const base=i*S, nb=(i+1)*S;
-      const cFill=cur[i]===EMPTY?1:0, cEmpty=cur[i]===FILLED?1:0;
-      let cf=INF,ce=INF;
-      for(let st=0;st<S;st++){
-        const fv=f[base+st]; if(fv>=INF)continue;
-        if(lv!==EMPTY){ const ns=fNext[st]; if(ns>=0){ const c=fv+cFill+b[nb+ns]; if(c<cf)cf=c; } }
-        if(lv!==FILLED){ const ns=eNext[st]; if(ns>=0){ const c=fv+cEmpty+b[nb+ns]; if(c<ce)ce=c; } }
-      }
-      costF[i]=cf; costE[i]=ce;
-    }
-    let tot=f[L*S+endSt]; if(endSt2>=0) tot=Math.min(tot,f[L*S+endSt2]);
-    return tot;
-  }
   place(lockVal, wF, wE, out){
     const {L,S,f,eNext,fNext,endSt,endSt2,choice,prevS}=this;
     const INF=1e18;
@@ -1210,155 +1691,6 @@ class LineDP {
   }
 }
 
-function solveLS(p, locked, opts={}){
-  const W=p.width,H=p.height;
-  const rng=mulberry(opts.seed??12345);
-  const maxSteps=opts.maxSteps??400000;
-  const rowDP=p.rows.map(c=>new LineDP(c,W));
-  const colDP=p.cols.map(c=>new LineDP(c,H));
-  const grid=new Int8Array(W*H);
-  const maxL=Math.max(W,H);
-  const cur=new Int8Array(maxL), out=new Int8Array(maxL), lockArr=new Int8Array(maxL);
-  const wF=new Float64Array(maxL), wE=new Float64Array(maxL);
-  const rowLock=(y)=>{ for(let x=0;x<W;x++){ const v=locked[y*W+x]; lockArr[x]=v===UNKNOWN?-1:v; } return lockArr; };
-  const colLock=(x)=>{ for(let y=0;y<H;y++){ const v=locked[y*W+x]; lockArr[y]=v===UNKNOWN?-1:v; } return lockArr; };
-  const getRow=(y)=>{ for(let x=0;x<W;x++)cur[x]=grid[y*W+x]; return cur; };
-  const getCol=(x)=>{ for(let y=0;y<H;y++)cur[y]=grid[y*W+x]; return cur; };
-  const rowCostArr=new Float64Array(H), colCostArr=new Float64Array(W);
-  const rowCF=[],rowCE=[],colCF=[],colCE=[];
-  for(let y=0;y<H;y++){rowCF.push(new Float64Array(W));rowCE.push(new Float64Array(W));}
-  for(let x=0;x<W;x++){colCF.push(new Float64Array(H));colCE.push(new Float64Array(H));}
-  const rowDirty=new Uint8Array(H).fill(1), colDirty=new Uint8Array(W).fill(1);
-  const refreshRow=(y)=>{ rowCostArr[y]=rowDP[y].costs(getRow(y),rowLock(y),rowCF[y],rowCE[y]); rowDirty[y]=0; };
-  const refreshCol=(x)=>{ colCostArr[x]=colDP[x].costs(getCol(x),colLock(x),colCF[x],colCE[x]); colDirty[x]=0; };
-  const refreshAll=()=>{ let t=0; for(let y=0;y<H;y++){refreshRow(y);t+=rowCostArr[y];} for(let x=0;x<W;x++){refreshCol(x);t+=colCostArr[x];} return t; };
-  // init rows
-  for(let y=0;y<H;y++){ wF.fill(0); wE.fill(0); rowDP[y].place(rowLock(y),wF,wE,out); for(let x=0;x<W;x++)grid[y*W+x]=out[x]; }
-  let cost=refreshAll();
-  let best=cost, bestGrid=grid.slice();
-  const flipDelta=(cell)=>{
-    const y=(cell/W)|0,x=cell%W;
-    const old=grid[cell], nw=old===FILLED?EMPTY:FILLED;
-    const fcRnew=nw===FILLED?rowCF[y][x]:rowCE[y][x];
-    const fcRold=old===FILLED?rowCF[y][x]:rowCE[y][x];
-    const fcCnew=nw===FILLED?colCF[x][y]:colCE[x][y];
-    const fcCold=old===FILLED?colCF[x][y]:colCE[x][y];
-    const dR=Math.min(fcRnew-1,fcRold+1)-rowCostArr[y];
-    const dC=Math.min(fcCnew-1,fcCold+1)-colCostArr[x];
-    return dR+dC;
-  };
-  const doFlip=(cell)=>{
-    const y=(cell/W)|0,x=cell%W;
-    grid[cell]=grid[cell]===FILLED?EMPTY:FILLED;
-    const oldCost=rowCostArr[y]+colCostArr[x];
-    refreshRow(y); refreshCol(x);
-    cost+= (rowCostArr[y]+colCostArr[x])-oldCost;
-  };
-  const lineMove=(isRow,idx,T)=>{
-    // returns true if accepted
-    if(isRow){
-      const y=idx;
-      for(let x=0;x<W;x++) if(colDirty[x]) refreshCol(x);
-      for(let x=0;x<W;x++){ wF[x]=colCF[x][y]; wE[x]=colCE[x][y]; }
-      const oldRow=Int8Array.from(getRow(y).subarray(0,W));
-      rowDP[y].place(rowLock(y),wF,wE,out);
-      let delta=-rowCostArr[y];
-      const changed=[];
-      for(let x=0;x<W;x++) if(out[x]!==oldRow[x]){ grid[y*W+x]=out[x]; changed.push(x); }
-      const newCosts=new Map();
-      for(const x of changed){ const nc=colDP[x].cost(getCol(x),colLock(x)); newCosts.set(x,nc); delta+=nc-colCostArr[x]; }
-      if(delta<=0||rng()<Math.exp(-delta/T)){
-        rowCostArr[y]=0; rowDirty[y]=1;
-        for(const x of changed){ colCostArr[x]=newCosts.get(x); colDirty[x]=1; }
-        cost+=delta;
-        return true;
-      }
-      for(let x=0;x<W;x++) grid[y*W+x]=oldRow[x];
-      return false;
-    } else {
-      const x=idx;
-      for(let y=0;y<H;y++) if(rowDirty[y]) refreshRow(y);
-      for(let y=0;y<H;y++){ wF[y]=rowCF[y][x]; wE[y]=rowCE[y][x]; }
-      const oldCol=Int8Array.from(getCol(x).subarray(0,H));
-      colDP[x].place(colLock(x),wF,wE,out);
-      let delta=-colCostArr[x];
-      const changed=[];
-      for(let y=0;y<H;y++) if(out[y]!==oldCol[y]){ grid[y*W+x]=out[y]; changed.push(y); }
-      const newCosts=new Map();
-      for(const y of changed){ const nc=rowDP[y].cost(getRow(y),rowLock(y)); newCosts.set(y,nc); delta+=nc-rowCostArr[y]; }
-      if(delta<=0||rng()<Math.exp(-delta/T)){
-        colCostArr[x]=0; colDirty[x]=1;
-        for(const y of changed){ rowCostArr[y]=newCosts.get(y); rowDirty[y]=1; }
-        cost+=delta;
-        return true;
-      }
-      for(let y=0;y<H;y++) grid[y*W+x]=oldCol[y];
-      return false;
-    }
-  };
-  let steps=0, sinceImprove=0;
-  const T0=opts.T0??1.5, T1=opts.T1??0.02;
-  while(steps<maxSteps&&cost>0){
-    steps++;
-    const frac=steps/maxSteps;
-    const T=T0*Math.pow(T1/T0,frac);
-    const r=rng();
-    if(r<0.12){
-      const isR=rng()<0.5; lineMove(isR,(rng()*(isR?H:W))|0,T);
-    } else {
-      // flip move: pick violated line, evaluate candidates with cached deltas (refresh perp lazily for top candidates)
-      const violated=[];
-      for(let y=0;y<H;y++) if(rowCostArr[y]>0) violated.push(y);
-      for(let x=0;x<W;x++) if(colCostArr[x]>0) violated.push(H+x);
-      if(violated.length===0) break;
-      const li=violated[(rng()*violated.length)|0];
-      const cands=[];
-      if(li<H){
-        const y=li; if(rowDirty[y])refreshRow(y);
-        for(let x=0;x<W;x++){
-          const cell=y*W+x; if(locked[cell]!==UNKNOWN)continue;
-          cands.push({cell,d:flipDelta(cell)});
-        }
-      } else {
-        const x=li-H; if(colDirty[x])refreshCol(x);
-        for(let y=0;y<H;y++){
-          const cell=y*W+x; if(locked[cell]!==UNKNOWN)continue;
-          cands.push({cell,d:flipDelta(cell)});
-        }
-      }
-      if(cands.length===0) continue;
-      cands.sort((a,b)=>a.d-b.d);
-      // exact-check top 3 (refresh their perp lines)
-      let chosen=null;
-      for(let i=0;i<Math.min(3,cands.length);i++){
-        const cell=cands[i].cell;
-        const y=(cell/W)|0,x=cell%W;
-        if(rowDirty[y])refreshRow(y);
-        if(colDirty[x])refreshCol(x);
-        const d=flipDelta(cell);
-        if(!chosen||d<chosen.d) chosen={cell,d};
-      }
-      if(chosen&&(chosen.d<=0||rng()<Math.exp(-chosen.d/T))){
-        doFlip(chosen.cell);
-      }
-    }
-    if(cost<best){ best=cost; bestGrid=grid.slice(); sinceImprove=0; } else sinceImprove++;
-    if(sinceImprove>30000&&cost>0){
-      grid.set(bestGrid);
-      // perturb: a few random line moves at high T + random flips
-      for(let n=0;n<40;n++){
-        const cell=(rng()*grid.length)|0;
-        if(locked[cell]===UNKNOWN) grid[cell]=grid[cell]===FILLED?EMPTY:FILLED;
-      }
-      cost=refreshAll();
-      sinceImprove=0;
-    }
-    if(steps%50000===0) console.log(' step',steps,'cost',cost,'best',best,'T',T.toFixed(3));
-  }
-  return {grid:bestGrid,cost:best,steps};
-}
-
-
 // ---------- entry wrapper ----------
 export function parsePuzzle(text){
   const lines=text.trim().split('\n');
@@ -1376,14 +1708,6 @@ export function gridText(p,grid){
     out.push(row);
   }
   return out.join('\n')+'\n';
-}
-function puzzleSeed(p){
-  let h=2166136261>>>0;
-  const mix=(n)=>{ h^=(n+0x9e3779b9)>>>0; h=Math.imul(h,16777619)>>>0; };
-  mix(p.width); mix(p.height);
-  for(const c of p.rows){ mix(c.length); for(const v of c)mix(v); }
-  for(const c of p.cols){ mix(c.length); for(const v of c)mix(v); }
-  return h>>>0;
 }
 // fallback completion: per-row placement via DP respecting fixed cells, else all empty
 function fallbackGrid(p, fixed){
@@ -1404,25 +1728,29 @@ export class EntrySolver {
   constructor(p){
     this.p=p;
     this.solution=null;
-    this.lsGrid=null;
     this.workSpent=0;
-    // interleaved variant plan: [variantIndex, cumulative work limit for that variant]
+    this.side=Math.max(p.width,p.height);
+    this.useBP=this.side>=38;
+    // BP variants: A (primary dive), B (fallback dive, different BP dynamics), then v1 CDCL variants.
     this.variantDefs=[
-      {probeK:4,trialCap:40,restartBase:60},
+      {probeK:4,trialCap:40,restartBase:60,bp:true,bpDamp:0.4,bpInitIters:45,bpCadence:150,bpDiveConflicts:1500,bpCoreGap:2000,bpProbeCap:64,bpCoreMode:true},
+      {probeK:6,trialCap:60,restartBase:100,bp:true,bpDamp:0.55,bpInitIters:60,bpCadence:100,bpDiveConflicts:2500,bpCoreGap:1200,bpProbeCap:64,minReasons:false},
       {probeK:3,trialCap:30,restartBase:40},
-      {probeK:6,trialCap:50,restartBase:100},
       {probeK:12,trialCap:120,restartBase:200},
+      {probeK:6,trialCap:60,restartBase:100,bp:true,bpDamp:0.5,bpInitIters:120,bpCadence:80,bpDiveConflicts:1500,bpCoreGap:2000,bpProbeCap:64,bpCoreMode:true},
     ];
-    this.plan=[[0,3200000],[1,2200000],[2,1600000],[3,Infinity]];
+    this.plan=this.useBP?[[0,2000000],[1,4000000],[4,4000000],[2,1200000],[3,Infinity]]
+                          :[[0,3200000],[2,2200000],[3,Infinity]];
     this.planIdx=0;
-    this.solvers=[null,null,null,null];
-    this.solver=this.getSolver(0);
+    this.solvers=[null,null,null,null,null];
+    this.solver=this.getSolver(this.plan[0][0]);
   }
   getSolver(i){
     if(!this.solvers[i]){
       const v=this.variantDefs[i];
       const s=new CDCLSolver(this.p);
       s.probeK=v.probeK; s.probeRounds=1; s.restartBase=v.restartBase; s.trialCap=v.trialCap;
+      if(v.bp&&this.useBP){ s.bpDive=true; s.bpDamp=v.bpDamp; s.bpCadence=v.bpCadence; s.bpDiveConflicts=v.bpDiveConflicts; s._bpInitIters=v.bpInitIters; s.bpCoreGap=v.bpCoreGap; s.bpProbeCap=v.bpProbeCap; if(v.minReasons===false)s.minReasons=false; if(v.bpCoreMode)s.bpCoreMode=true; }
       this.solvers[i]=s;
     }
     return this.solvers[i];
@@ -1444,19 +1772,12 @@ export class EntrySolver {
         const rs=s.rootStage();
         if(rs==='solved'){ this.solution=s.grid.slice(); return true; }
         if(rs==='contradiction'){ return false; }
-        if(!this.lsGrid&&lsSteps>0){
+        if(s.bpDive&&!s.bpBelief){
           const unk=s.N-s.fixedCount;
           if(unk>250){
-            s.work+=lsSteps*6;
-            try{
-              const locked=s.grid.slice();
-              const ls=solveLS(this.p,locked,{maxSteps:lsSteps,seed:puzzleSeed(this.p)});
-              this.lsGrid=ls.grid;
-              if(ls.cost===0&&verifyGrid(this.p,ls.grid)){ this.solution=ls.grid.slice(); return true; }
-            }catch(e){ /* LS failure: continue without phases */ }
+            try{ s.computeBP(s._bpInitIters??45); }catch(e){ /* BP failure: continue without */ }
           }
         }
-        if(this.lsGrid) s.setPhasesFromGrid(this.lsGrid);
       }
       const othersWork=this.work-s.work;
       s.workLimit=Math.min(lim, workLimit-othersWork);
@@ -1470,11 +1791,8 @@ export class EntrySolver {
   }
   fallback(){
     if(this.solution) return this.solution;
-    if(this.lsGrid) return this.lsGrid;
-    // use root-fixed cells if available
     let fixed=null;
     try{ fixed=this.solver.grid; }catch(e){}
-    // only level-0 assignments are entailed; rebuild fixed from assignLevel 0
     const f=new Int8Array(this.p.width*this.p.height);
     for(let i=0;i<f.length;i++) f[i]=this.solver.assignLevel[i]===0?this.solver.grid[i]:UNKNOWN;
     return fallbackGrid(this.p,f);
