@@ -7,13 +7,13 @@ import { EntrySolver, gridText, parsePuzzle, verifyGrid } from './solver.mjs';
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-const TOTAL_WORK_CAP = 1000000;
-const CHUNK = 150000;
+const TOTAL_WORK_CAP = 4600000;
+const CHUNK = 1200000;
 
 function tierBudget(side) {
-  if (side <= 30) return 90000;
-  if (side <= 50) return 450000;
-  return 120000;
+  if (side <= 30) return 150000;
+  if (side <= 50) return 2200000;
+  return 60000;
 }
 function lsStepsFor(side) {
   if (side >= 60) return 6000;
@@ -52,12 +52,16 @@ function fallbackFor(e) {
 }
 
 let totalUsed = 0;
-// Pass 1: tier budgets in id order.
-for (const e of entries) {
+// Pass 1: tier budgets, small first, then mid, then big; global cap enforced.
+const pass1Rank = (side) => (side <= 30 ? 0 : side <= 50 ? 1 : 2);
+const pass1Order = [...entries].sort((a, b) => pass1Rank(a.side) - pass1Rank(b.side) || (a.id < b.id ? -1 : 1));
+for (const e of pass1Order) {
   if (!e.puzzle) continue;
+  const remaining = TOTAL_WORK_CAP - totalUsed;
+  if (remaining <= 0) continue;
   try {
     e.solver = new EntrySolver(e.puzzle);
-    const budget = tierBudget(e.side);
+    const budget = Math.min(tierBudget(e.side), remaining);
     const ok = e.solver.run(budget, lsStepsFor(e.side));
     totalUsed += e.solver.work;
     if (ok && e.solver.solution && verifyGrid(e.puzzle, e.solver.solution)) {
@@ -72,9 +76,12 @@ for (const e of entries) {
 const tierRank = (side) => (side > 30 && side <= 50 ? 0 : side > 50 ? 1 : 2);
 const unsolved = entries.filter((e) => e.puzzle && !e.solved).sort((a, b) => tierRank(a.side) - tierRank(b.side) || b.side - a.side || (a.id < b.id ? -1 : 1));
 let progress = true;
+let midPhase = true;
 while (progress && totalUsed < TOTAL_WORK_CAP) {
   progress = false;
-  for (const e of unsolved) {
+  const active = midPhase ? unsolved.filter((e) => e.side > 30 && e.side <= 50) : unsolved;
+  if (midPhase && active.every((e) => e.solved)) { midPhase = false; progress = true; continue; }
+  for (const e of active) {
     if (e.solved) continue;
     if (totalUsed >= TOTAL_WORK_CAP) break;
     try {
